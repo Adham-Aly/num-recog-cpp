@@ -1,9 +1,13 @@
+#include <algorithm>
 #include <cstdio>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <vector>
 #include <cmath>
+#include <random>
 #include "cli_helpers.hpp"
+#include "mnist.hpp"
 
 using namespace std;
 
@@ -28,6 +32,11 @@ struct Gradient {
     vector<vec> bAdjoint; // dc/db for each bias for each neuron in each layer
 };
 
+struct EvalResult {
+    double loss;
+    double accuracy;
+};
+
 double sigmoid(double z) {
     return 1.0 / (1.0 + exp(-z));
 }
@@ -37,6 +46,32 @@ double sigmoidPrime(double z) {
     return s * (1.0 - s);
 }
 
+
+// this function copies the examples from start up to (but not including) end into a new dataset.
+Dataset dataset_splitting(const Dataset& full_dataset, int start, int end) {
+    if (start < 0 || start > end || end > static_cast<int>(full_dataset.size())) {
+        throw out_of_range("dataset_splitting: invalid range [" + to_string(start) + ", " + to_string(end) + ")");
+    }
+
+    Dataset new_dataset;
+    new_dataset.rows = full_dataset.rows;
+    new_dataset.cols = full_dataset.cols;
+    new_dataset.images.reserve(end - start);
+    new_dataset.labels.reserve(end - start);
+
+    for (int i = start; i < end; i++) {
+        new_dataset.images.push_back(full_dataset.images[i]); // copies all of the image's pixels
+        new_dataset.labels.push_back(full_dataset.labels[i]);
+    }
+
+    return new_dataset;
+}
+
+/*
+ * Note: the activations of the first layer (layer 0) are verbatim just the "inputLayer" that
+ * gets passed in (aka the 28x28 pixels of the image). Layer 0 has no preactivations, because it has
+ * no incoming weights or biases.
+ */
 void forwardPass(vec& inputLayer, Network& net, SavedValues& saved) {
     int layerCount = net.numLayers;
 
@@ -77,33 +112,270 @@ void forwardPass(vec& inputLayer, Network& net, SavedValues& saved) {
 
 void backwardPass(Network& net, SavedValues& saved, Gradient& gradients, vec& y) {
     int layers = net.numLayers;
+    /*
+     * We store the "zBar" outside the main loop, because the the values of the
+     * z adjoints are used between layers - not just within one singular layer.
+     */
     vector<vec> zBar(layers);
 
-    for (int i = layers - 1; i > 0; i--) {
+    for (int i = layers - 1; i > 0; i--) { // loop over layers, from output layer to input layer
+        /*
+         * size the current layer's zBar vector
+         * each neuron has its own associated z Adjoint
+         */
         zBar[i] = vec(net.sizes[i]);
         vec aBar(net.sizes[i]);
-        if (i == layers - 1) {
+        if (i == layers - 1) { // check if we are on the output layer.
+            /*
+             * Compute the a adjoints for the neurons in the output layer.
+             * This loops every neuron in the output layer.
+            */
             for (int j = 0; j < net.sizes[i]; j++) {
                 aBar[j] = saved.a[i][j] - y[j];
             }
         } else {
+            // loop over every neuron in the current layer, and calculate its a Adjoint
             for (int j = 0; j < net.sizes[i]; j++) {
                 aBar[j] = 0;
+                /* Loop over every neuron from the next layer, and use its z adjoints
+                 * along with the stored weight that the l+1 neuron has for its connection
+                 * with the current neuron.
+                */
                 for (int k = 0; k < net.sizes[i + 1]; k++) {
                     aBar[j] += zBar[i + 1][k] * net.weightsMatrices[i + 1][k][j];
                 }
             }
         }
 
+        /*
+         * this loop computes and stores the z adjoint for each neuron in the current layer,
+         * (including the output layer), and then computes the w and b adjoints and
+         * saves them into the passed-in gradient struct.
+         */
         for (int j = 0; j < net.sizes[i]; j++) {
             zBar[i][j] = aBar[j] * sigmoidPrime(saved.z[i][j]);
             gradients.bAdjoint[i][j] = zBar[i][j];
 
+            /* Computes the w Adjoints. Requires looping over every activation from the
+             * previous layer (which are "stored values" computed from the forward pass).
+             * This is because each neuron has "k" associated w Adjoints, where k is the
+             * number of neurons from the layer before it.
+             */
             for (int k = 0; k < net.sizes[i - 1]; k++) {
                 gradients.wAdjoint[i][j][k] = zBar[i][j] * saved.a[i - 1][k];
             }
         }
     }
+}
+
+vec build_y(const Dataset& dataset, int example_index) {
+
+    vec y(10, 0);
+    y[dataset.labels[example_index]] = 1;
+
+    return y;
+
+}
+
+EvalResult evaluate(Network& network, Dataset& dataset, SavedValues& savedValues) {
+    EvalResult result;
+
+    int num_right = 0;
+    double total_cost = 0; // the sum of every example's cost. Gets averaged at the end.
+
+    // loop over every image in the dataset.
+    for (int i = 0; i < dataset.size(); i++) {
+        forwardPass(dataset.images[i], network, savedValues);
+
+        const vec& outputLayer = savedValues.a[network.numLayers - 1];
+        vec y = build_y(dataset, i);
+
+        double prediction_value = -1; // every sigmoid output is above 0, so any output beats this
+        int prediction_index = 0;
+
+        /*
+         * This loop does two things for each output neuron: it checks whether the neuron has the
+         * highest activation so far (aka argmax), and it adds the neuron's part of this example's
+         * cost onto total_cost. Once the loop finishes, the whole cost of example i has been added.
+         */
+        for (int j = 0; j < outputLayer.size(); j++) {
+            if (outputLayer[j] > prediction_value) {
+                prediction_value = outputLayer[j];
+                prediction_index = j;
+            }
+
+            double diff = outputLayer[j] - y[j];
+            total_cost += 0.5 * diff * diff;
+        }
+
+        if (prediction_index == dataset.labels[i]) {
+            num_right += 1;
+        }
+    }
+
+    // cast to double, so that we don't do integer division.
+    result.loss = total_cost / static_cast<double>(dataset.size());
+    result.accuracy = static_cast<double>(num_right) / static_cast<double>(dataset.size());
+
+    return result;
+}
+
+// fills the network with random weights and biases. Assumes numLayers and sizes are already set.
+void init_network(Network& net, mt19937& rng) {
+    net.weightsMatrices = vector<matrix>(net.numLayers);
+    net.b = vector<vec>(net.numLayers);
+
+    // we're starting from l = 1, because the input layer has no weights or biases
+    for (int l = 1; l < net.numLayers; l++) {
+        /*
+         * The more neurons the previous layer has, the smaller we make the weights. This
+         * keeps the preactivations small, so that the sigmoids don't start out saturated.
+         */
+        normal_distribution<double> weightDist(0.0, 1.0 / sqrt(net.sizes[l - 1]));
+        normal_distribution<double> biasDist(0.0, 1.0);
+
+        net.weightsMatrices[l] = matrix(net.sizes[l], vec(net.sizes[l - 1]));
+        net.b[l] = vec(net.sizes[l]);
+
+        for (int i = 0; i < net.sizes[l]; i++) {
+            for (int j = 0; j < net.sizes[l - 1]; j++) {
+                net.weightsMatrices[l][i][j] = weightDist(rng);
+            }
+            net.b[l][i] = biasDist(rng);
+        }
+    }
+}
+
+/*
+ * Adds the example's gradient into the batch's running total. Both structs have the same
+ * shape, so we just add every w adjoint and b adjoint to its matching spot.
+ */
+void update_gradient(Gradient& batch_gradient, const Gradient& perExample_gradient, const Network& net) {
+    // we're starting from l = 1, because the input layer has no weights or biases
+    for (int l = 1; l < net.numLayers; l++) {
+        for (int i = 0; i < net.sizes[l]; i++) {
+            for (int j = 0; j < net.sizes[l - 1]; j++) {
+                batch_gradient.wAdjoint[l][i][j] += perExample_gradient.wAdjoint[l][i][j];
+            }
+            batch_gradient.bAdjoint[l][i] += perExample_gradient.bAdjoint[l][i];
+        }
+    }
+}
+
+void gradientDescent(Network& network, Dataset& full_dataset, mt19937& rng, int batch_size, double learningRate) {
+    Dataset training_set = dataset_splitting(full_dataset, 0, 50000);
+    Dataset validation_set = dataset_splitting(full_dataset, 50000, 60000);
+
+    SavedValues savedValues;
+
+    vector<int> order(training_set.size());
+    iota(order.begin(), order.end(), 0); // fills "order" with 0, 1, 2,...,n
+
+    double validation_loss;
+    int epoch = 0;
+    /*
+     * We assume we are being fed in a randomly initialized NN.
+     * At the start of each epoch, shuffle the training set.
+     * We assume that the batch_size passed in divides 50000.
+     */
+
+    int num_batches = training_set.size() / batch_size;
+
+    /*
+     * Give batch_gradient the same shape as the network's weights and biases, filled with 0s.
+     * Layer 0 stays empty, because the input layer has no weights or biases.
+     */
+    Gradient batch_gradient;
+    batch_gradient.wAdjoint.resize(network.numLayers);
+    batch_gradient.bAdjoint.resize(network.numLayers);
+
+    for (int l = 1; l < network.numLayers; l++) {
+        /*
+         * Each neuron in the current layer has its own row of w adjoints, with one w adjoint
+         * for each neuron from the layer before it (aka one for each of its weights).
+         * This is why the matrix is sizes[l] by sizes[l - 1]. Each neuron only has
+         * one bias though, so we only need one b adjoint for each neuron in the layer.
+         */
+        batch_gradient.wAdjoint[l] = matrix(network.sizes[l], vec(network.sizes[l - 1]));
+        batch_gradient.bAdjoint[l] = vec(network.sizes[l]);
+    }
+
+    // same shape, also filled with 0s. Will be overwritten by each example, obviously.
+    Gradient perExample_gradient = batch_gradient;
+
+    // stays all 0s. Used to reset batch_gradient at the start of each batch.
+    const Gradient zero_gradient = batch_gradient;
+
+    while (epoch < 30) {
+        // shuffle the training set at the start of each epoch
+        shuffle(order.begin(), order.end(), rng);
+
+        /*
+         * now loop over each batch, and calculate the average gradient over that
+         * batch, and then step.
+        */
+        for (int i = 0; i < num_batches; i++) {
+            batch_gradient = zero_gradient; // clear out the previous batch's gradients
+
+            // now loop over each one of the "examples" in the current batch.
+            for (int j = batch_size * i; j < batch_size * (i + 1); j++) {
+                // build the one-hot output vector, y.
+                vec y = build_y(training_set, order[j]);
+                forwardPass(training_set.images[order[j]], network, savedValues);
+                backwardPass(network, savedValues, perExample_gradient, y);
+
+                // add this example's gradient into the batch's running total.
+                update_gradient(batch_gradient, perExample_gradient, network);
+            }
+
+            /*
+             * Now step every weight and bias in the opposite direction of its gradient.
+             * batch_gradient holds the SUM of the gradients over the batch, so dividing by
+             * batch_size turns it into the average. We use l, n, and k here because i and j
+             * are already taken by the batch and example loops.
+             */
+            double stepSize = learningRate / batch_size;
+
+            /*
+             * Just as usual, the input layer (l=0) doesn't have weights and biases to
+             * adjust - so we start from the second layer (l=1).
+             */
+            for (int l = 1; l < network.numLayers; l++) {
+                // loop over each neuron
+                for (int n = 0; n < network.sizes[l]; n++) {
+                    // loop over the neuron's associated weights
+                    for (int k = 0; k < network.sizes[l - 1]; k++) {
+                        network.weightsMatrices[l][n][k] -= stepSize * batch_gradient.wAdjoint[l][n][k];
+                    }
+                    network.b[l][n] -= stepSize * batch_gradient.bAdjoint[l][n];
+                }
+            }
+        }
+
+        /*
+         * Now run the network on the validation set and print the performance.
+         */
+        EvalResult results = evaluate(network, validation_set, savedValues);
+        cout << "Epoch " << epoch << " results: " << results.accuracy << endl;
+        epoch++;
+    }
+}
+
+
+
+// Processes the "train" command: builds a random network and trains it on the training set.
+int cmd_train(const Args& args) {
+    Dataset train = load_mnist(DataDir, "train");
+    mt19937 rng(42); // fixed seed, so every run gives the same results
+
+    Network net;
+    net.sizes = {train.rows * train.cols, 30, 10}; // 784 inputs, 30 hidden neurons, 10 outputs
+    net.numLayers = net.sizes.size();
+
+    init_network(net, rng);
+    gradientDescent(net, train, rng, 10, 3.0); // batch size 10, learning rate 3.0
+
+    return 0;
 }
 
 int main(int argc, char* argv[]) {
@@ -112,7 +384,11 @@ int main(int argc, char* argv[]) {
     if (!args.empty() && args[0] == "show") {
         return cmd_show(args);
     }
-    cerr << "usage: ./mnist show [--index N]\n";
+    if (!args.empty() && args[0] == "train") {
+        return cmd_train(args);
+    }
+    cerr << "usage: ./mnist show [--index N]\n"
+         << "       ./mnist train\n";
 
     return 0;
 }

@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+// rows/cols are each image's height/width in pixels (28x28 for MNIST)
 struct Dataset {
     std::vector<std::vector<double>> images;
     std::vector<int> labels;
