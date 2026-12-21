@@ -271,7 +271,17 @@ void gradientDescent(Network& network, Dataset& full_dataset, mt19937& rng, int 
     vector<int> order(training_set.size());
     iota(order.begin(), order.end(), 0); // fills "order" with 0, 1, 2,...,n
 
-    double validation_loss;
+    /*
+     * Early stopping: we keep track of the lowest validation loss we've seen so far, and a copy
+     * of the network from that epoch. We start the best loss off huge, so that the first epoch
+     * always counts as an improvement. If the validation loss doesn't beat the best one for
+     * "patience" epochs in a row, we stop training and go back to the best network.
+     */
+    double best_validation_loss = 1e9;
+    Network best_network = network;
+    int epochs_without_improvement = 0;
+    const int patience = 5;
+
     int epoch = 0;
     /*
      * We assume we are being fed in a randomly initialized NN.
@@ -306,7 +316,7 @@ void gradientDescent(Network& network, Dataset& full_dataset, mt19937& rng, int 
     // stays all 0s. Used to reset batch_gradient at the start of each batch.
     const Gradient zero_gradient = batch_gradient;
 
-    while (epoch < 30) {
+    while (epoch < 10000) {
         // shuffle the training set at the start of each epoch
         shuffle(order.begin(), order.end(), rng);
 
@@ -356,9 +366,31 @@ void gradientDescent(Network& network, Dataset& full_dataset, mt19937& rng, int 
          * Now run the network on the validation set and print the performance.
          */
         EvalResult results = evaluate(network, validation_set, savedValues);
-        cout << "Epoch " << epoch << " results: " << results.accuracy << endl;
+        cout << "Epoch " << epoch << ": validation loss " << results.loss
+             << ", accuracy " << results.accuracy * 100 << "%" << endl;
+
+        if (results.loss < best_validation_loss) {
+            // new best, so save a copy of this network and reset the counter.
+            best_validation_loss = results.loss;
+            best_network = network;
+            epochs_without_improvement = 0;
+        } else {
+            /*
+             * The validation loss bounces around a little from epoch to epoch, so one bad
+             * epoch doesn't mean we're overfitting. We only stop once it's been "patience"
+             * epochs in a row without beating the best loss.
+             */
+            epochs_without_improvement++;
+            if (epochs_without_improvement >= patience) {
+                break;
+            }
+        }
+
         epoch++;
     }
+
+    // the last few epochs made the network worse, so go back to the best one we saw.
+    network = best_network;
 }
 
 
@@ -373,7 +405,7 @@ int cmd_train(const Args& args) {
     net.numLayers = net.sizes.size();
 
     init_network(net, rng);
-    gradientDescent(net, train, rng, 10, 3.0); // batch size 10, learning rate 3.0
+    gradientDescent(net, train, rng, 50000, 3.0); // batch size 10, learning rate 3.0
 
     return 0;
 }
