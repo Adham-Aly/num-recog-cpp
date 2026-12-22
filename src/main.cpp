@@ -37,6 +37,12 @@ struct EvalResult {
     double accuracy;
 };
 
+/*
+ * The sigmoid squashes any preactivation z into a number strictly between 0 and 1, so every
+ * neuron's activation (except for the input layer, whose activations are just the pixels) is
+ * always between 0 and 1. The output layer's activations then get compared against the one-hot
+ * y in the quadratic cost, 0.5 * sum of (a_j - y_j)^2, to get the cost of a specific example.
+ */
 double sigmoid(double z) {
     return 1.0 / (1.0 + exp(-z));
 }
@@ -168,9 +174,14 @@ void backwardPass(Network& net, SavedValues& saved, Gradient& gradients, vec& y)
     }
 }
 
-vec build_y(const Dataset& dataset, int example_index) {
+/*
+ * Builds the one-hot output vector for an example: all 0s, except for a 1 at the example's label.
+ * It has one entry for each neuron in the output layer, so it works for any number of classes
+ * (10 for MNIST, 47 for EMNIST Balanced).
+ */
+vec build_y(const Dataset& dataset, int example_index, const Network& net) {
 
-    vec y(10, 0);
+    vec y(net.sizes.back(), 0);
     y[dataset.labels[example_index]] = 1;
 
     return y;
@@ -188,7 +199,7 @@ EvalResult evaluate(Network& network, Dataset& dataset, SavedValues& savedValues
         forwardPass(dataset.images[i], network, savedValues);
 
         const vec& outputLayer = savedValues.a[network.numLayers - 1];
-        vec y = build_y(dataset, i);
+        vec y = build_y(dataset, i, network);
 
         double prediction_value = -1; // every sigmoid output is above 0, so any output beats this
         int prediction_index = 0;
@@ -263,8 +274,17 @@ void update_gradient(Gradient& batch_gradient, const Gradient& perExample_gradie
 }
 
 void gradientDescent(Network& network, Dataset& full_dataset, mt19937& rng, int batch_size, double learningRate) {
-    Dataset training_set = dataset_splitting(full_dataset, 0, 50000);
-    Dataset validation_set = dataset_splitting(full_dataset, 50000, 60000);
+    /*
+     * Split the full dataset into 90% training and 10% validation. We use the end of the
+     * dataset for validation, which is fine because the EMNIST files are already shuffled, so
+     * every class shows up in both sets. For EMNIST Balanced, that's 101,520 training examples
+     * and 11,280 validation examples.
+     */
+    int validation_size = full_dataset.size() / 10;
+    int training_size = full_dataset.size() - validation_size;
+
+    Dataset training_set = dataset_splitting(full_dataset, 0, training_size);
+    Dataset validation_set = dataset_splitting(full_dataset, training_size, full_dataset.size());
 
     SavedValues savedValues;
 
@@ -286,7 +306,8 @@ void gradientDescent(Network& network, Dataset& full_dataset, mt19937& rng, int 
     /*
      * We assume we are being fed in a randomly initialized NN.
      * At the start of each epoch, shuffle the training set.
-     * We assume that the batch_size passed in divides 50000.
+     * If batch_size doesn't divide the training set size, the few leftover examples
+     * just get skipped that epoch (they get shuffled into a batch in later epochs).
      */
 
     int num_batches = training_set.size() / batch_size;
@@ -330,7 +351,7 @@ void gradientDescent(Network& network, Dataset& full_dataset, mt19937& rng, int 
             // now loop over each one of the "examples" in the current batch.
             for (int j = batch_size * i; j < batch_size * (i + 1); j++) {
                 // build the one-hot output vector, y.
-                vec y = build_y(training_set, order[j]);
+                vec y = build_y(training_set, order[j], network);
                 forwardPass(training_set.images[order[j]], network, savedValues);
                 backwardPass(network, savedValues, perExample_gradient, y);
 
@@ -397,15 +418,19 @@ void gradientDescent(Network& network, Dataset& full_dataset, mt19937& rng, int 
 
 // Processes the "train" command: builds a random network and trains it on the training set.
 int cmd_train(const Args& args) {
-    Dataset train = load_mnist(DataDir, "train");
+    Dataset train = load_mnist(DataDir, TrainPrefix);
     mt19937 rng(42); // fixed seed, so every run gives the same results
 
+    /*
+     * 784 inputs, then 3 hidden layers that get smaller as we go (256, 128, 64), and
+     * then 47 outputs (one output neuron for each character in LabelChars).
+     */
     Network net;
-    net.sizes = {train.rows * train.cols, 30, 10}; // 784 inputs, 30 hidden neurons, 10 outputs
+    net.sizes = {train.rows * train.cols, 256, 128, 64, 47};
     net.numLayers = net.sizes.size();
 
     init_network(net, rng);
-    gradientDescent(net, train, rng, 50000, 3.0); // batch size 10, learning rate 3.0
+    gradientDescent(net, train, rng, option(args, "batch", 10), option(args, "lr", 3.0)); // defaults: batch size 10, learning rate 3.0
 
     return 0;
 }
@@ -420,7 +445,7 @@ int main(int argc, char* argv[]) {
         return cmd_train(args);
     }
     cerr << "usage: ./mnist show [--index N]\n"
-         << "       ./mnist train\n";
+         << "       ./mnist train [--batch N] [--lr X]\n";
 
     return 0;
 }

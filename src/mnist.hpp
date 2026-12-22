@@ -60,8 +60,15 @@ inline std::vector<std::vector<double>> load_images(const std::string& path, int
             throw std::runtime_error(path + " file ended early");
         }
 
-        for (std::size_t p = 0; p < pixels; p++) {
-            images[i][p] = buffer[p] / 255.0;
+        /*
+         * EMNIST stores each image transposed (aka column by column, instead of row by row like
+         * MNIST). So the pixel at row r, column c sits at buffer[c * rows + r] in the file. We
+         * copy it into images[i][r * cols + c], so that the images we store are row by row.
+         */
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                images[i][r * cols + c] = buffer[c * rows + r] / 255.0;
+            }
         }
     }
 
